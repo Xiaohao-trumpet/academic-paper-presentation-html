@@ -16,7 +16,7 @@
         <div class="nav-content">
             <a class="nav-brand" href="#briefing">JENGA · Paper Briefing</a>
             <div class="nav-links">
-                <a href="#background">背景</a>
+                <a href="#background">背景与现状</a>
                 <a href="#method">方法</a>
                 <a href="#experiments">实验</a>
                 <a href="#takeaway">总结</a>
@@ -72,46 +72,57 @@
 
                 <div class="paper-grid">
                     <section class="paper-section anchor-section" id="background">
-                        <h2><i data-feather="help-circle"></i> 1. 问题背景：GPU 算力没吃满，先被 KV Cache 卡住</h2>
-                        <p>LLM 自回归解码一次只生成一个 token，单请求难以充分利用 GPU。推理引擎通常把多个请求组成 batch，
-                        但 batch 中每个请求都要在 GPU 上保存中间表示，KV Cache 因而成为比计算更早到来的容量瓶颈。</p>
+                        <h2><i data-feather="book-open"></i> 1. 研究背景、相关工作与问题引入</h2>
+
+                        <p><span class="highlight">研究的是什么问题？</span>
+                        LLM 自回归解码一次只生成一个 token，单请求很难充分利用 GPU。推理系统通常把多个请求组成 batch 来提高计算利用率，
+                        但每个请求都要在 GPU 上保留历史 token 的 KV Cache；batch 越大，缓存占用越高，因此<strong>如何高效管理 GPU
+                        中的推理缓存、容纳更多并发请求</strong>，成为提高 LLM serving 吞吐的关键问题。</p>
+
+                        <p><span class="highlight">已有工作怎样解决？</span>
+                        现有研究分别从分页、虚拟内存、模型专用策略以及压缩/卸载等角度降低 KV Cache 的容量压力：</p>
+                        <div class="compact-grid">
+                            <div class="mini-card">
+                                <h3>PagedAttention / vLLM</h3>
+                                <p>借鉴操作系统分页，把变长请求的 KV Cache 映射到固定物理页，显著减少请求长度差异造成的碎片，并成为主流推理引擎的基础方案。</p>
+                            </div>
+                            <div class="mini-card">
+                                <h3>vAttention</h3>
+                                <p>使用 GPU 虚拟内存为请求分配连续 KV 空间，但分配粒度较粗、驱动操作开销较大，也无法直接表达不同层的 prefix-subset 依赖。</p>
+                            </div>
+                            <div class="mini-card">
+                                <h3>模型专用方案</h3>
+                                <p>SLoRA、Marconi、SmartSpec 分别面向 LoRA、Mamba 前缀缓存和推测解码，针对性强，但每出现一种模型结构就需要重新设计策略。</p>
+                            </div>
+                            <div class="mini-card">
+                                <h3>压缩与卸载</h3>
+                                <p>GQA/MLA、KV pruning、CPU/磁盘卸载可以减少缓存量或扩展容量，但没有统一不同缓存尺寸、命中规则和淘汰生命周期。</p>
+                            </div>
+                        </div>
+
+                        <p><span class="highlight">为什么这些方案现在不够用？</span>
+                        PagedAttention 在传统、同质 Transformer 上非常有效，但它隐含依赖两个条件：
+                        一是不同 token、不同层的缓存尺寸相同，可以共享固定 page size；二是生成下一个 token
+                        依赖完整历史前缀，所以所有缓存拥有相同生命周期。现代模型正在同时打破这两个条件：</p>
                         <ul class="academic-list">
-                            <li><strong>PagedAttention 的贡献：</strong>像操作系统分页一样，把变长请求的 KV Cache 映射到固定物理页，减少由请求长度差异造成的碎片。</li>
-                            <li><strong>隐含假设 A——固定尺寸：</strong>不同 token、不同层的 embedding/KV Cache 尺寸相同，因此一个固定 page size 就够用。</li>
-                            <li><strong>隐含假设 B——全前缀依赖：</strong>生成下一个 token 需要整个历史前缀，因此所有历史 token 的缓存生命周期一致。</li>
-                            <li><strong>现实变化：</strong>滑动窗口、动态 token dropping、Mamba/SSM、VLM 的视觉缓存与交叉注意力、推测解码的大小模型，让“尺寸”和“依赖”都变得异构。</li>
+                            <li><strong>尺寸异构：</strong>VLM 同时保存视觉 embedding、文本 KV 与 cross-attention KV；推测解码同时运行大小模型；Mamba state 也远大于单 token KV。</li>
+                            <li><strong>依赖异构：</strong>全注意力依赖完整前缀，滑动窗口只依赖最近一段 token，动态稀疏注意力会丢弃部分 token，Mamba 则递归依赖最新状态。</li>
                         </ul>
 
                         <div class="figure-frame">
                             <img src="./fig/jenga/heterogeneity-overview.png" alt="传统与异构大模型的缓存结构对比">
                         </div>
-                        <div class="figure-caption">论文图 2：异构性不只来自模型大小，还来自缓存尺寸、token 依赖范围和层类型；这正是固定页、统一生命周期失效的根因。</div>
-                    </section>
+                        <div class="figure-caption">论文图 2：从传统同质 Transformer 到滑动窗口、token dropping、Mamba、VLM 和推测解码，缓存尺寸与依赖范围都不再统一。</div>
 
-                    <section class="paper-section">
-                        <h2><i data-feather="book-open"></i> 2. 相关工作与局限</h2>
-                        <div class="compact-grid">
-                            <div class="mini-card">
-                                <h3>PagedAttention / vLLM</h3>
-                                <p>解决变长序列的外部碎片，但同一逻辑页按层切片，默认所有层共享同一种 page size 与缓存语义；遇到异构层就会过度分配。</p>
-                            </div>
-                            <div class="mini-card">
-                                <h3>vAttention</h3>
-                                <p>用 GPU 虚拟内存为请求分配连续 KV 空间，但粒度较粗、驱动分配开销较大，也无法直接表达 prefix-subset 依赖。</p>
-                            </div>
-                            <div class="mini-card">
-                                <h3>模型专用方案</h3>
-                                <p>SLoRA、Marconi、SmartSpec 分别面向 LoRA、Mamba 前缀缓存、推测解码；优化有效，但需要按场景单独设计。</p>
-                            </div>
-                            <div class="mini-card">
-                                <h3>压缩与卸载</h3>
-                                <p>GQA/MLA、KV pruning、CPU/磁盘卸载减少或扩展容量，却没有给不同尺寸与不同依赖提供统一的分配/淘汰抽象。</p>
-                            </div>
+                        <div class="note-box background-bridge">
+                            <strong>问题落点：</strong>现有通用分配器擅长处理“请求长度不同”，却没有统一处理“缓存类型不同”。
+                            这会带来两个直接问题：不同尺寸被塞入统一页面时产生内存浪费；不同依赖被套用统一缓存策略时降低前缀命中。
+                            JENGA 正是围绕这两个问题展开。
                         </div>
                     </section>
 
                     <section class="paper-section">
-                        <h2><i data-feather="target"></i> 3. 研究动机：两个被异构性打破的假设</h2>
+                        <h2><i data-feather="target"></i> 2. 两个核心挑战：尺寸异构与依赖异构</h2>
 
                         <div class="challenge-block">
                             <span class="challenge-index">C1</span>
@@ -144,7 +155,7 @@
                     </section>
 
                     <section class="paper-section anchor-section" id="method">
-                        <h2><i data-feather="layers"></i> 4. 方法总览：兼容层 + 定制层</h2>
+                        <h2><i data-feather="layers"></i> 3. 方法总览：兼容层 + 定制层</h2>
                         <p>JENGA 在 scheduler 与 workers 之间替换内存管理器。上层保留对请求和层语义的理解，下层仍使用可复用的固定大页；
                         分配由 <strong>LCM allocator</strong> 协调，释放与前缀复用由 <strong>prefix-subset evictor</strong> 协调。</p>
 
@@ -165,7 +176,7 @@
                     </section>
 
                     <section class="paper-section">
-                        <h2><i data-feather="grid"></i> 4.1 LCM 两级内存分配</h2>
+                        <h2><i data-feather="grid"></i> 3.1 LCM 两级内存分配</h2>
                         <p><span class="highlight">第一层：兼容大页。</span>
                         已知模型中各缓存类型所需的小页尺寸为 <em>s</em><sub>1</sub>…<em>s</em><sub>k</sub>，JENGA 选择：</p>
                         <div class="math-box">
@@ -192,7 +203,7 @@
                     </section>
 
                     <section class="paper-section">
-                        <h2><i data-feather="shuffle"></i> 4.2 新内存布局与 request-aware 分配</h2>
+                        <h2><i data-feather="shuffle"></i> 3.2 新内存布局与 request-aware 分配</h2>
                         <p><span class="highlight">从 layer→page 改为 page→layer。</span>
                         PagedAttention 先按层切整块张量，再在层内分页，导致一个逻辑页跨多个物理片段，类型之间难以交换。
                         JENGA 先分页、再在页内按层切，使每个小页物理连续。</p>
@@ -214,7 +225,7 @@
                     </section>
 
                     <section class="paper-section">
-                        <h2><i data-feather="archive"></i> 4.3 可定制的 Prefix Caching</h2>
+                        <h2><i data-feather="archive"></i> 3.3 可定制的 Prefix Caching</h2>
                         <p>JENGA 不把每种注意力写死在内存管理器里，而是让层类型实现三个统一接口：</p>
                         <ul class="academic-list api-list">
                             <li><code>update_last_access(request, time)</code>：哪些 token 在本轮真正被访问，用于粗粒度平衡 LRU。</li>
@@ -253,7 +264,7 @@
                     </section>
 
                     <section class="paper-section">
-                        <h2><i data-feather="image"></i> 4.4 两个代表性扩展场景</h2>
+                        <h2><i data-feather="image"></i> 3.4 两个代表性扩展场景</h2>
                         <ul class="academic-list">
                             <li><strong>VLM + chunked prefill：</strong>图像 embedding 被某个 prefill chunk 消费后即可释放；若引擎预先分配全量 KV，
                             还可让图像 embedding 缓存复用已经生成的 KV，避免每个 chunk 重跑 vision encoder。</li>
@@ -263,7 +274,7 @@
                     </section>
 
                     <section class="paper-section anchor-section" id="experiments">
-                        <h2><i data-feather="settings"></i> 5. 实验设定</h2>
+                        <h2><i data-feather="settings"></i> 4. 实验设定</h2>
                         <p class="note-box">论文没有显式写 RQ 编号。为了汇报清晰，下面把作者的 Evaluation 重新组织成五个“要回答的问题”，
                         每个问题都对应论文中的直接证据。</p>
                         <div class="setup-grid">
@@ -292,7 +303,7 @@
                     </section>
 
                     <section class="paper-section">
-                        <h2><i data-feather="bar-chart-2"></i> 6. 实验与结果</h2>
+                        <h2><i data-feather="bar-chart-2"></i> 5. 实验与结果</h2>
 
                         <div class="result-block">
                             <h3 class="result-title">Q1：JENGA 能否提高端到端吞吐，而不牺牲低负载延迟？</h3>
@@ -380,7 +391,7 @@
                     </section>
 
                     <section class="paper-section">
-                        <h2><i data-feather="alert-triangle"></i> 7. 局限与批判性阅读</h2>
+                        <h2><i data-feather="alert-triangle"></i> 6. 局限与批判性阅读</h2>
                         <ul class="academic-list">
                             <li><strong>发表状态：</strong>当前材料是 2025 年 3 月提交的 arXiv v1，页面未标明正式会议接收信息，结论应按预印本看待。</li>
                             <li><strong>端到端 baseline 范围：</strong>完整端到端主要对比 vLLM；SGLang/TGI 因只支持部分被测模型，出现在 breakdown 而非所有模型的公平全覆盖对比。</li>
@@ -391,7 +402,7 @@
                     </section>
 
                     <section class="paper-section anchor-section" id="takeaway">
-                        <h2><i data-feather="check-circle"></i> 8. 汇报收束</h2>
+                        <h2><i data-feather="check-circle"></i> 7. 汇报收束</h2>
                         <div class="takeaway-grid">
                             <div class="takeaway-card">
                                 <span>问题</span>
