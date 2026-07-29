@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="JENGA 论文中文学术汇报：面向异构大模型推理的高效 GPU 内存管理。">
+    <title>JENGA 论文中文汇报</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Libre+Baskerville:wght@400;700&family=Source+Sans+3:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <script src="https://unpkg.com/feather-icons"></script>
+    <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+    <nav class="navbar" aria-label="页面导航">
+        <div class="nav-content">
+            <a class="nav-brand" href="#briefing">JENGA · Paper Briefing</a>
+            <div class="nav-links">
+                <a href="#background">背景</a>
+                <a href="#method">方法</a>
+                <a href="#experiments">实验</a>
+                <a href="#takeaway">总结</a>
+            </div>
+        </div>
+    </nav>
+
+    <main class="container">
+        <section id="briefing">
+            <article class="card paper-card">
+                <div class="paper-venue">中文学术汇报 | arXiv:2503.18292v1 · cs.DC | 2025-03-24</div>
+                <h1 class="paper-title">JENGA: Effective Memory Management for Serving LLM with Heterogeneity</h1>
+                <p class="paper-subtitle">JENGA：面向异构大模型推理服务的高效内存管理</p>
+                <div class="paper-authors">
+                    Chen Zhang, Kuntai Du, Shu Liu, Woosuk Kwon, Xiangxi Mo, Yufeng Wang, Xiaoxuan Liu,
+                    Kaichao You, Zhuohan Li, Mingsheng Long, Jidong Zhai, Joseph Gonzalez, Ion Stoica
+                </div>
+                <div class="paper-links">
+                    <a href="https://arxiv.org/abs/2503.18292" target="_blank" rel="noopener noreferrer">
+                        <i data-feather="external-link"></i> arXiv 页面
+                    </a>
+                    <a href="./2503.18292.pdf" target="_blank">
+                        <i data-feather="file-text"></i> 本地论文 PDF
+                    </a>
+                </div>
+
+                <hr class="paper-divider">
+
+                <div class="key-message">
+                    <span class="key-label">一句话结论</span>
+                    <p>PagedAttention 把“同尺寸、全前缀依赖”当成默认条件；JENGA 用 <strong>LCM 两级分配</strong>统一不同尺寸的缓存，
+                    再用 <strong>prefix-subset 接口</strong>表达不同层的命中与淘汰规则，从而把异构模型的内存浪费转化为更大的 batch 和更高吞吐。</p>
+                </div>
+
+                <div class="stats-grid headline-stats" aria-label="论文关键结果">
+                    <div class="stat-item">
+                        <div class="stat-value">79.6%</div>
+                        <div class="stat-label">最高内存浪费改善空间</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-value">4.92×</div>
+                        <div class="stat-label">H100 最高吞吐提升</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-value">1.80×</div>
+                        <div class="stat-label">H100 平均吞吐提升</div>
+                    </div>
+                    <div class="stat-item">
+                        <div class="stat-value">0.04%</div>
+                        <div class="stat-label">JENGA KV 浪费率</div>
+                    </div>
+                </div>
+
+                <div class="paper-grid">
+                    <section class="paper-section anchor-section" id="background">
+                        <h2><i data-feather="help-circle"></i> 1. 问题背景：GPU 算力没吃满，先被 KV Cache 卡住</h2>
+                        <p>LLM 自回归解码一次只生成一个 token，单请求难以充分利用 GPU。推理引擎通常把多个请求组成 batch，
+                        但 batch 中每个请求都要在 GPU 上保存中间表示，KV Cache 因而成为比计算更早到来的容量瓶颈。</p>
+                        <ul class="academic-list">
+                            <li><strong>PagedAttention 的贡献：</strong>像操作系统分页一样，把变长请求的 KV Cache 映射到固定物理页，减少由请求长度差异造成的碎片。</li>
+                            <li><strong>隐含假设 A——固定尺寸：</strong>不同 token、不同层的 embedding/KV Cache 尺寸相同，因此一个固定 page size 就够用。</li>
+                            <li><strong>隐含假设 B——全前缀依赖：</strong>生成下一个 token 需要整个历史前缀，因此所有历史 token 的缓存生命周期一致。</li>
+                            <li><strong>现实变化：</strong>滑动窗口、动态 token dropping、Mamba/SSM、VLM 的视觉缓存与交叉注意力、推测解码的大小模型，让“尺寸”和“依赖”都变得异构。</li>
+                        </ul>
+
+                        <div class="figure-frame">
+                            <img src="./fig/jenga/heterogeneity-overview.png" alt="传统与异构大模型的缓存结构对比">
+                        </div>
+                        <div class="figure-caption">论文图 2：异构性不只来自模型大小，还来自缓存尺寸、token 依赖范围和层类型；这正是固定页、统一生命周期失效的根因。</div>
+                    </section>
+
+                    <section class="paper-section">
+                        <h2><i data-feather="book-open"></i> 2. 相关工作与局限</h2>
+                        <div class="compact-grid">
+                            <div class="mini-card">
+                                <h3>PagedAttention / vLLM</h3>
+                                <p>解决变长序列的外部碎片，但同一逻辑页按层切片，默认所有层共享同一种 page size 与缓存语义；遇到异构层就会过度分配。</p>
+                            </div>
+                            <div class="mini-card">
+                                <h3>vAttention</h3>
+                                <p>用 GPU 虚拟内存为请求分配连续 KV 空间，但粒度较粗、驱动分配开销较大，也无法直接表达 prefix-subset 依赖。</p>
+                            </div>
+                            <div class="mini-card">
+                                <h3>模型专用方案</h3>
+                                <p>SLoRA、Marconi、SmartSpec 分别面向 LoRA、Mamba 前缀缓存、推测解码；优化有效，但需要按场景单独设计。</p>
+                            </div>
+                            <div class="mini-card">
+                                <h3>压缩与卸载</h3>
+                                <p>GQA/MLA、KV pruning、CPU/磁盘卸载减少或扩展容量，却没有给不同尺寸与不同依赖提供统一的分配/淘汰抽象。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <section class="paper-section">
+                        <h2><i data-feather="target"></i> 3. 研究动机：两个被异构性打破的假设</h2>
+
+                        <div class="challenge-block">
+                            <span class="challenge-index">C1</span>
+                            <div>
+                                <h3>不同尺寸导致过度分配与碎片</h3>
+                                <p>以 Llama 3.2 11B Vision 为例：32 个 self-attention 层只需要文本 token 的 KV，
+                                8 个 cross-attention 层只需要图像 token 的 KV。若请求含 <em>T</em> 个文本 token、<em>I</em> 个图像 token，
+                                每层每 token 的缓存为 <em>E</em> 字节：</p>
+                                <div class="math-box">
+                                    M<sub>PagedAttention</sub> = (T + I) × (32 + 8) × E<br>
+                                    M<sub>ideal</sub> = (32T + 8I) × E
+                                </div>
+                                <p>MMMU-pro 平均每请求有 6,193 个图像 token、43 个文本 token，由此造成 <strong>79.6%</strong> 的内存浪费；
+                                Gemma-2 与 Ministral 的理论浪费也分别可达 25% 和 56.25%。</p>
+                            </div>
+                        </div>
+
+                        <div class="challenge-block">
+                            <span class="challenge-index">C2</span>
+                            <div>
+                                <h3>不同依赖导致统一前缀缓存策略失效</h3>
+                                <p>全注意力要求整个前缀都在缓存中；滑动窗口只要求最近 <em>W</em> 个 token；Mamba 只递归依赖最新状态。
+                                因此命中规则必须按层定制，同时淘汰还要满足两条全局约束：</p>
+                                <ul class="academic-list">
+                                    <li><strong>Balanced：</strong>不能把某一种层的缓存淘汰得过多，否则模型级前缀命中会被最弱一层卡住。</li>
+                                    <li><strong>Aligned：</strong>不同层应尽量淘汰相同 token 集合；若各层各丢一部分，集合并集会让更多前缀整体失效。</li>
+                                </ul>
+                            </div>
+                        </div>
+                    </section>
+
+                    <section class="paper-section anchor-section" id="method">
+                        <h2><i data-feather="layers"></i> 4. 方法总览：兼容层 + 定制层</h2>
+                        <p>JENGA 在 scheduler 与 workers 之间替换内存管理器。上层保留对请求和层语义的理解，下层仍使用可复用的固定大页；
+                        分配由 <strong>LCM allocator</strong> 协调，释放与前缀复用由 <strong>prefix-subset evictor</strong> 协调。</p>
+
+                        <div class="figure-frame narrow-figure">
+                            <img src="./fig/jenga/method-overview.png" alt="JENGA 两级内存管理总览">
+                        </div>
+                        <div class="figure-caption">论文图 5：全局层负责兼容与协调；每种层类型拥有自己的小页 allocator 和 evictor。</div>
+
+                        <div class="flow-diagram" aria-label="JENGA 执行流程">
+                            <div class="flow-node"><strong>解析模型</strong><br>收集全部缓存尺寸与层类型</div>
+                            <div class="flow-arrow">→</div>
+                            <div class="flow-node"><strong>大页兼容</strong><br>LCM 统一物理分配粒度</div>
+                            <div class="flow-arrow">→</div>
+                            <div class="flow-node"><strong>小页定制</strong><br>按 self-attn / Mamba / VLM 切分</div>
+                            <div class="flow-arrow">→</div>
+                            <div class="flow-node"><strong>依赖感知</strong><br>定制命中与淘汰，选择公共前缀</div>
+                        </div>
+                    </section>
+
+                    <section class="paper-section">
+                        <h2><i data-feather="grid"></i> 4.1 LCM 两级内存分配</h2>
+                        <p><span class="highlight">第一层：兼容大页。</span>
+                        已知模型中各缓存类型所需的小页尺寸为 <em>s</em><sub>1</sub>…<em>s</em><sub>k</sub>，JENGA 选择：</p>
+                        <div class="math-box">
+                            L = lcm(s<sub>1</sub>, s<sub>2</sub>, …, s<sub>k</sub>),
+                            &nbsp;&nbsp;n<sub>i</sub> = L / s<sub>i</sub>
+                        </div>
+                        <p><em>L</em> 是所有类型都能整除的物理大页；<em>n</em><sub>i</sub> 是一个大页能切出的第 <em>i</em> 类小页数量。
+                        例如图像页 256、文本页 384，则大页为 LCM(256,384)=768，可切成 3 个图像页或 2 个文本页。</p>
+
+                        <div class="figure-frame narrow-figure">
+                            <img src="./fig/jenga/lcm-two-level-allocation.png" alt="LCM 大页与不同类型小页的切分">
+                        </div>
+                        <div class="figure-caption">论文图 6：LCM 大页消除类型之间的外部碎片，小页保持每种层所需的高效连续布局。</div>
+
+                        <p><span class="highlight">第二层：类型专用小页。</span>
+                        每种层的 allocator 在需要时向 LCM allocator 申请一个大页并切分；当该大页内所有小页都空闲时，再把整页归还。
+                        这相当于利用“模型结构预先已知”的 slab allocator 特例。</p>
+
+                        <div class="note-box">
+                            <strong>为什么不是 GCD 或 MAX？</strong>
+                            GCD 虽无内部碎片，却会把张量切得过细，需要大量专用 GPU kernel；MAX 会让小类型留下空洞，或被迫在一页塞过多 token，
+                            降低分配与前缀命中的粒度。LCM 不改 kernel，内部空洞再交给 request-aware 策略缓解。
+                        </div>
+                    </section>
+
+                    <section class="paper-section">
+                        <h2><i data-feather="shuffle"></i> 4.2 新内存布局与 request-aware 分配</h2>
+                        <p><span class="highlight">从 layer→page 改为 page→layer。</span>
+                        PagedAttention 先按层切整块张量，再在层内分页，导致一个逻辑页跨多个物理片段，类型之间难以交换。
+                        JENGA 先分页、再在页内按层切，使每个小页物理连续。</p>
+
+                        <div class="figure-frame">
+                            <img src="./fig/jenga/memory-layout.png" alt="PagedAttention 与 JENGA 的内存布局对比">
+                        </div>
+                        <div class="figure-caption">论文图 7：JENGA 改变物理排列，却仍可用 start pointer、执行页大小和 page ID 映射到原 PagedAttention kernel 接口。</div>
+
+                        <p><span class="highlight">兼容性。</span>
+                        每层仍把 <code>kv_cache_start_ptr</code>、<code>page_size_exec</code>、<code>pageid_exec</code>
+                        传给原有 attention kernel；worker 侧主要只需为各层类型准备不同 metadata。作者实现约 4,000 行 Python，
+                        不修改 CUDA kernel，并称可兼容 vLLM v0.6.4 的 90 个模型。</p>
+
+                        <p><span class="highlight">Request-aware。</span>
+                        同一请求通常集中释放。JENGA 优先把同一请求的小页放入同一大页：先找该请求关联的空闲小页；
+                        没有就申请并绑定新大页；再退化到其他请求关联但空闲的小页。这样请求结束时更容易一次释放完整大页，
+                        避免“分配交错、释放成组”造成的内部碎片。</p>
+                    </section>
+
+                    <section class="paper-section">
+                        <h2><i data-feather="archive"></i> 4.3 可定制的 Prefix Caching</h2>
+                        <p>JENGA 不把每种注意力写死在内存管理器里，而是让层类型实现三个统一接口：</p>
+                        <ul class="academic-list api-list">
+                            <li><code>update_last_access(request, time)</code>：哪些 token 在本轮真正被访问，用于粗粒度平衡 LRU。</li>
+                            <li><code>set_prefix_length(request)</code>：给同一时间戳的页设置一致的前缀次序，用于跨层对齐淘汰。</li>
+                            <li><code>get_possible_prefix(is_hit)</code>：根据各 token 是否仍在缓存，返回该层所有合法前缀。</li>
+                        </ul>
+                        <div class="math-box">
+                            P<sub>i</sub> = 第 i 种层返回的合法前缀集合，
+                            &nbsp;&nbsp;p<sup>*</sup> = longest( ⋂<sub>i</sub> P<sub>i</sub> )
+                        </div>
+                        <p>全局 prefix-subset evictor 取所有层合法集合的最长公共前缀，保证“每层都能复用”后才宣告模型级命中。</p>
+
+                        <div class="figure-frame narrow-figure">
+                            <img src="./fig/jenga/prefix-cache-api.png" alt="JENGA 针对滑动窗口层的前缀缓存接口">
+                        </div>
+                        <div class="figure-caption">论文图 9：以滑动窗口为例，只更新窗口内 token 的访问时间，命中时只要求窗口覆盖范围仍在缓存。</div>
+
+                        <div class="compact-grid">
+                            <div class="mini-card">
+                                <h3>Sliding Window</h3>
+                                <p>只更新最近窗口内 token；窗口外缓存更早变“冷”。一个前缀命中只需其末尾窗口完整存在。</p>
+                            </div>
+                            <div class="mini-card">
+                                <h3>Mamba</h3>
+                                <p>state 远大于单 token KV，JENGA 默认每 512 token 缓存一个状态，只更新最后一个已缓存状态。</p>
+                            </div>
+                            <div class="mini-card">
+                                <h3>Vision Cache</h3>
+                                <p>丢一个图像 token 就可能重算整张图。JENGA 让同一图像 token 共享随机优先级，倾向整图淘汰而非多图各丢一部分。</p>
+                            </div>
+                            <div class="mini-card">
+                                <h3>LCM 大页淘汰</h3>
+                                <p>协调大页释放与小页命中：优先复用同请求、同类型空闲页，再按大页内小页的访问状态选择可回收对象。</p>
+                            </div>
+                        </div>
+                    </section>
+
+                    <section class="paper-section">
+                        <h2><i data-feather="image"></i> 4.4 两个代表性扩展场景</h2>
+                        <ul class="academic-list">
+                            <li><strong>VLM + chunked prefill：</strong>图像 embedding 被某个 prefill chunk 消费后即可释放；若引擎预先分配全量 KV，
+                            还可让图像 embedding 缓存复用已经生成的 KV，避免每个 chunk 重跑 vision encoder。</li>
+                            <li><strong>Speculative decoding：</strong>draft 小模型与 target 大模型的 KV 尺寸不同，注册后可自动纳入同一 LCM 兼容层，
+                            不再手工切固定内存池。</li>
+                        </ul>
+                    </section>
+
+                    <section class="paper-section anchor-section" id="experiments">
+                        <h2><i data-feather="settings"></i> 5. 实验设定</h2>
+                        <p class="note-box">论文没有显式写 RQ 编号。为了汇报清晰，下面把作者的 Evaluation 重新组织成五个“要回答的问题”，
+                        每个问题都对应论文中的直接证据。</p>
+                        <div class="setup-grid">
+                            <div>
+                                <h3>平台</h3>
+                                <p>H100 80GB + CUDA 12.5；L4 24GB + CUDA 12.4。默认平台为 H100。</p>
+                            </div>
+                            <div>
+                                <h3>Baselines</h3>
+                                <p>端到端主对比为 vLLM v0.6.3，仅替换内存管理；分解实验还对比 SGLang、TGI。推测解码对比 vLLM-max 与 SmartSpec 风格的 vLLM-manual。</p>
+                            </div>
+                            <div>
+                                <h3>模型覆盖</h3>
+                                <p>Llama 3.2 Vision、Gemma-2、Ministral、Jamba、Character.ai、PyramidKV，以及同质 Llama 作为开销对照。</p>
+                            </div>
+                            <div>
+                                <h3>数据与指标</h3>
+                                <p>文本模型用 MMLU-pro，滑动窗口长上下文用 arXiv-QA，多模态用 MMMU-pro；指标含吞吐、E2EL、TTFT、TPOT、batch size、浪费率与 cache hit rate。</p>
+                            </div>
+                        </div>
+
+                        <div class="figure-frame narrow-figure">
+                            <img src="./fig/jenga/evaluation-setup.png" alt="实验模型、数据集与硬件规模">
+                        </div>
+                        <div class="figure-caption">论文表 1：覆盖 cross-attention、sliding window、Mamba、KV sharing、token dropping 与标准 self-attention。</div>
+                    </section>
+
+                    <section class="paper-section">
+                        <h2><i data-feather="bar-chart-2"></i> 6. 实验与结果</h2>
+
+                        <div class="result-block">
+                            <h3 class="result-title">Q1：JENGA 能否提高端到端吞吐，而不牺牲低负载延迟？</h3>
+                            <ul class="academic-list">
+                                <li><strong>实验形式：</strong>在 H100、L4 上对比原生 vLLM 与只替换内存管理器的 JENGA，覆盖六类异构模型和标准 Llama。</li>
+                                <li><strong>主要现象：</strong>H100 上最高 <strong>4.92×</strong>、平均 <strong>1.80×</strong>；L4 上最高 <strong>3.29×</strong>、平均 <strong>1.69×</strong>。标准 Llama 基本持平，说明没有明显同质模型开销。</li>
+                                <li><strong>结果分析：</strong>提升最大的是原本被固定页浪费卡住的模型；Ministral 在 L4 上 vLLM OOM，而 JENGA 能运行。</li>
+                            </ul>
+                            <div class="figure-frame">
+                                <img src="./fig/jenga/end-to-end-throughput.png" alt="H100 与 L4 上的端到端吞吐对比">
+                            </div>
+                            <div class="figure-caption">论文图 13：JENGA 的收益跨 GPU 与异构类型成立；标准 Llama 的 1.03×/1.08×说明兼容层不是靠牺牲常规模型换性能。</div>
+
+                            <ul class="academic-list result-followup">
+                                <li><strong>延迟：</strong>请求率低于 1.2 req/s 时，两者平均只差 2.6%；高负载下 JENGA 的 E2E latency 最多降低 2.24×、TTFT 最多降低 29.43×。</li>
+                                <li><strong>负面结果也要讲：</strong>JENGA 的 TPOT 更高，因为它每步塞入更多请求、计算量更大；把 batch 控制为相同大小后可达到相同 TPOT。</li>
+                            </ul>
+                            <div class="figure-frame">
+                                <img src="./fig/jenga/latency-under-load.png" alt="不同请求率下的端到端延迟、首 token 延迟和每 token 延迟">
+                            </div>
+                            <div class="figure-caption">论文图 14：低负载不损害时延，高负载靠更大 batch 显著降低排队和首 token 时间；TPOT 的上升揭示了吞吐—单步时延权衡。</div>
+                            <p class="talk-track"><strong>讲解落点：</strong>JENGA 没有让单次 attention 算得更快，而是让同样 GPU 内存容纳更多有效请求，减少排队与重复计算。</p>
+                        </div>
+
+                        <div class="result-block">
+                            <h3 class="result-title">Q2：吞吐提升是否真的来自更大 batch 与更少碎片？</h3>
+                            <ul class="academic-list">
+                                <li><strong>Batch 实验：</strong>20 个请求同时到达，输入 55k–110k token、输出 50–100 token，模拟长文档问答。</li>
+                                <li><strong>主要现象：</strong>JENGA 平均 decode batch 为 <strong>5.39</strong>，对比 vLLM/SGLang/TGI 的 2.63/2.74/2.50，约大 <strong>1.95×</strong>；300 步内完成，而其他系统约需 600 步。</li>
+                            </ul>
+                            <div class="figure-frame">
+                                <img src="./fig/jenga/decode-batch-size.png" alt="不同推理引擎的解码批量变化">
+                            </div>
+                            <div class="figure-caption">论文图 15：红线长期维持更大 batch，直接解释总调度步数为何减半。</div>
+
+                            <ul class="academic-list result-followup">
+                                <li><strong>碎片实验：</strong>Ministral 的静态与动态长度 trace 中，vLLM 平均浪费 <strong>38.2%</strong> KV Cache；JENGA 只浪费 <strong>0.04%</strong>。</li>
+                                <li><strong>动态适配：</strong>JENGA 会按 workload 在 self-attention 与 sliding-window 层之间交换容量，self-attention KV 占已分配 KV 的比例在 27.8%–54.5% 间变化。</li>
+                            </ul>
+                            <div class="figure-frame narrow-figure">
+                                <img src="./fig/jenga/memory-fragmentation.png" alt="Ministral 静态和动态请求轨迹下的 GPU 内存分解">
+                            </div>
+                            <div class="figure-caption">论文图 16：vLLM 红色区域是已分配却不保存有效 KV 的内存；JENGA 几乎消除红色，并能动态调整两种层的配额。</div>
+                            <p class="talk-track"><strong>讲解落点：</strong>这组 breakdown 把“内存管理更好”闭环成“浪费更少 → batch 更大 → 调度步数更少 → 吞吐更高”。</p>
+                        </div>
+
+                        <div class="result-block">
+                            <h3 class="result-title">Q3：层语义感知的 prefix caching 是否真的提高复用？</h3>
+                            <ul class="academic-list">
+                                <li><strong>实验形式：</strong>用不同数量的 arXiv 文章占据缓存，每篇文章后提出多个问题，测 cache hit rate 与 token throughput。</li>
+                                <li><strong>主要现象：</strong>文章数 ≤3 时容量充足，两系统接近；压力增大后，JENGA 命中率最多高 <strong>1.60×</strong>，吞吐最多高 <strong>1.77×</strong>。</li>
+                                <li><strong>结果分析：</strong>vLLM 把 sliding-window 当成 full attention；JENGA 优先淘汰窗口外 token，把有限容量留给真正影响命中的后缀。</li>
+                            </ul>
+                            <div class="figure-frame narrow-figure">
+                                <img src="./fig/jenga/prefix-caching.png" alt="文章数量变化时的前缀命中率与吞吐">
+                            </div>
+                            <div class="figure-caption">论文图 17：缓存压力小时定制策略略有两次分配开销；压力大时，语义感知淘汰的命中优势转化为吞吐优势。</div>
+                        </div>
+
+                        <div class="result-block">
+                            <h3 class="result-title">Q4：VLM 的视觉 embedding 缓存能否避免 chunked prefill 重算？</h3>
+                            <ul class="academic-list">
+                                <li><strong>实验形式：</strong>MMMU-pro，chunked prefill batch size=1024；对比多种 VLM 在是否复用 vision encoder 输出时的吞吐与 E2E latency。</li>
+                                <li><strong>主要现象：</strong>作者报告 vision embedding cache 带来约 <strong>1.88× 吞吐</strong>和 <strong>1.60× 延迟</strong>改善；图中个别模型吞吐最高 3.53×。</li>
+                                <li><strong>结果分析：</strong>传统引擎可能在每个 prefill chunk 重跑视觉编码器；JENGA 将视觉 embedding 作为独立缓存类型，只为每个请求编码一次。</li>
+                            </ul>
+                            <div class="figure-frame">
+                                <img src="./fig/jenga/vlm-chunked-prefill.png" alt="视觉语言模型 chunked prefill 的吞吐与端到端延迟">
+                            </div>
+                            <div class="figure-caption">论文图 18：独立管理 vision embedding 不只是省显存，也直接避免视觉编码器重复计算。</div>
+                        </div>
+
+                        <div class="result-block">
+                            <h3 class="result-title">Q5：统一分配能否泛化到 speculative decoding？</h3>
+                            <ul class="academic-list">
+                                <li><strong>实验形式：</strong>大模型使用表 1 规模，小模型为 Gemma2 2B 或其他 1B；对比统一大页 vLLM-max、手工切分 vLLM-manual 与 JENGA。</li>
+                                <li><strong>主要现象：</strong>异构模型上 JENGA 相对 vLLM-max 平均提升 <strong>1.58×</strong>，Character 场景达到 <strong>3.30×</strong>；标准 Llama 与手工最优方案基本相同。</li>
+                                <li><strong>结果分析：</strong>LCM 兼容层能自动处理 draft/target 两种 KV 尺寸，达到手工方案的效果，同时避免为每个模型组合重新切内存池。</li>
+                            </ul>
+                            <div class="figure-frame">
+                                <img src="./fig/jenga/speculative-decoding.png" alt="推测解码场景的吞吐对比">
+                            </div>
+                            <div class="figure-caption">论文图 19：自动内存管理在异构大小模型上收益明显；同质 Llama 的 0.97×也提示收益并非所有场景都为正。</div>
+                        </div>
+                    </section>
+
+                    <section class="paper-section">
+                        <h2><i data-feather="alert-triangle"></i> 7. 局限与批判性阅读</h2>
+                        <ul class="academic-list">
+                            <li><strong>发表状态：</strong>当前材料是 2025 年 3 月提交的 arXiv v1，页面未标明正式会议接收信息，结论应按预印本看待。</li>
+                            <li><strong>端到端 baseline 范围：</strong>完整端到端主要对比 vLLM；SGLang/TGI 因只支持部分被测模型，出现在 breakdown 而非所有模型的公平全覆盖对比。</li>
+                            <li><strong>LCM 上界：</strong>不同尺寸的最小公倍数可能很大。作者报告 vLLM v0.6.4 支持模型中最极端的 Jamba 为小页的 84×，未观察到性能下降，但未来更复杂组合仍可能放大元数据和页内碎片。</li>
+                            <li><strong>吞吐与 TPOT：</strong>更大 batch 提高系统吞吐，却可能增加单个输出 token 的执行时间；部署时仍要结合 SLO 调 scheduler。</li>
+                            <li><strong>扩展边界：</strong>论文证明了 speculative decoding 的同进程大小模型场景，但“在同一引擎完整服务多个任意模型”仍被作者列为未来工作。</li>
+                        </ul>
+                    </section>
+
+                    <section class="paper-section anchor-section" id="takeaway">
+                        <h2><i data-feather="check-circle"></i> 8. 汇报收束</h2>
+                        <div class="takeaway-grid">
+                            <div class="takeaway-card">
+                                <span>问题</span>
+                                <p>现代 LLM 的缓存尺寸与依赖语义已经异构，PagedAttention 的两个同质假设不再成立。</p>
+                            </div>
+                            <div class="takeaway-card">
+                                <span>方法</span>
+                                <p>LCM 大页统一物理兼容性，类型小页保持高效执行；prefix-subset API 将层语义注入淘汰与命中。</p>
+                            </div>
+                            <div class="takeaway-card">
+                                <span>证据</span>
+                                <p>碎片率、batch、cache hit、VLM 与 speculative decoding 的多组 breakdown 共同支撑端到端收益。</p>
+                            </div>
+                        </div>
+
+                        <div class="closing-script">
+                            <h3>60 秒讲法</h3>
+                            <p>“这篇论文观察到，PagedAttention 成功依赖两个假设：不同层的 KV 尺寸相同，而且生成下一个 token 要用完整前缀。
+                            但滑动窗口、Mamba、VLM 和推测解码同时打破了这两个假设。JENGA 的解法分两层：先取各类页尺寸的最小公倍数做兼容大页，
+                            再在页内切成类型专用小页，并按请求聚集分配；同时通过三个 prefix-subset 接口，让不同层自己声明访问、淘汰和合法前缀，
+                            全局只取各层都能命中的最长公共前缀。实验中它把 Ministral 的 KV 浪费从 38.2% 降到 0.04%，H100 平均吞吐提升 1.80×、最高 4.92×。
+                            所以它的核心价值不是一个针对某模型的优化，而是给异构 LLM 缓存提供了统一、可扩展的内存管理抽象。”</p>
+                        </div>
+                    </section>
+                </div>
+            </article>
+        </section>
+    </main>
+
+    <footer>
+        <div class="container">
+            <div class="copyright">
+                JENGA 论文中文学术汇报 · 内容依据 arXiv:2503.18292v1 整理<br>
+                <i>用于组会讲解与学术交流；图表版权归原论文作者所有。</i>
+            </div>
+        </div>
+    </footer>
+
+    <script src="./main.js"></script>
+</body>
+</html>
